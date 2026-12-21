@@ -1502,3 +1502,8 @@ div.basemap-style-btn.active img {
 body.dvz-trial-bar .main-area {
 	bottom: var(--dvz-trial-bar-height, 0px);
 }
+
+/* keep the source credit clear of the basemap's attribution (bottom right) */
+.basemap-on .dvz-sample-credit {
+	bottom: 30px;
+}

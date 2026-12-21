@@ -4,7 +4,7 @@ import { El } from './gui-el';
 import { SimpleButton } from './gui-elements';
 import { GUI } from './gui-lib';
 import { importSessionData } from './gui-session-snapshot-control.mjs';
-import { gated, requireAction, normalizeSampleUrl, getSampleFileName } from './gui-dataviz-preview.mjs';
+import { gated, normalizeSampleUrl, getSampleFileName, checkDownloadItems } from './gui-dataviz-preview.mjs';
 
 // @cb function(<FileList>)
 function DropControl(gui, el, cb) {
@@ -121,6 +121,10 @@ export function ImportControl(gui, opts) {
   var queuedFiles = [];
   var manifestFiles = opts.files || [];
   var initialDataUrl = opts.data_url || null;
+  // dataviz.jp preview: ?files= / ?data_url= of a page opened with dvz_resume are held
+  // until it is known whether the session is restored (see releaseDeferredImport())
+  var deferredFiles = opts.deferred_files || [];
+  var deferredDataUrl = opts.deferred_data_url || null;
   var pendingDownloads = 0;
   var catalog;
 
@@ -196,14 +200,24 @@ export function ImportControl(gui, opts) {
       url: url,
       basename: info.name || getSampleFileName(url) || GUI.getUrlFilename(url)
     };
-    var countBefore = model.getDatasets().length;
+    var datasetsBefore = model.getDatasets().slice();
+    var historyBefore = gui.session.getCommands().length;
     return downloadItems([item], !!info.quick).then(function() {
-      var ok = model.getDatasets().length > countBefore;
+      var datasets = model.getDatasets().filter(function(dataset) {
+        return !datasetsBefore.includes(dataset);
+      });
+      var ok = datasets.length > 0;
       var sampleUrl = ok ? normalizeSampleUrl(item.url) : null;
       if (sampleUrl) {
         gui.dispatchEvent('sample_imported', Object.assign({}, info, {
           name: item.basename,
-          url: sampleUrl
+          url: sampleUrl,
+          datasets: datasets,
+          // history entries added by this import ("-i <name>"; files in a zip file
+          // have their own names)
+          entries: gui.session.getCommands().slice(historyBefore).filter(function(cmd) {
+            return /^-i\s/.test(cmd);
+          })
         }));
       }
       return ok;
@@ -212,22 +226,54 @@ export function ImportControl(gui, opts) {
   this.importSampleFromUrl = importSampleFromUrl;
 
   // true if data has been loaded or is being downloaded
+  // (files held for dvz_resume are not counted)
   this.hasDataOrPendingImport = function() {
     return !model.isEmpty() || pendingDownloads > 0 || manifestFiles.length > 0 || !!initialDataUrl;
   };
 
+  this.hasDeferredImport = function() {
+    return deferredFiles.length > 0 || !!deferredDataUrl;
+  };
+
+  // @load true: import the held files (the preview gate still checks the URLs);
+  //   false: drop them (the session has been restored)
+  this.releaseDeferredImport = function(load) {
+    var files = deferredFiles;
+    var dataUrl = deferredDataUrl;
+    deferredFiles = [];
+    deferredDataUrl = null;
+    if (!load || !files.length && !dataUrl) return;
+    manifestFiles = manifestFiles.concat(files);
+    initialDataUrl = initialDataUrl || dataUrl;
+    if (gui.getMode() == 'import') {
+      gui.container.removeClass('splash-screen');
+      loadInitialFiles();
+    } else {
+      gui.enterMode('import');
+    }
+  };
+
   function turnOn() {
+    if (!loadInitialFiles() && model.isEmpty()) {
+      gui.container.addClass('splash-screen');
+    }
+  }
+
+  // Returns true if files from the page URL (or the manifest) are being loaded
+  function loadInitialFiles() {
     if (manifestFiles.length > 0) {
       downloadFiles(manifestFiles, true);
       manifestFiles = [];
       initialDataUrl = null;
-    } else if (initialDataUrl) {
+      return true;
+    }
+    if (initialDataUrl) {
       // ?data_url= (quick view)
       importSampleFromUrl(initialDataUrl, {quick: true});
       initialDataUrl = null;
-    } else if (model.isEmpty()) {
-      gui.container.addClass('splash-screen');
+      return true;
     }
+    return false;
   }
 
   function turnOff() {
@@ -486,21 +532,6 @@ export function ImportControl(gui, opts) {
     } finally {
       pendingDownloads--;
     }
-  }
-
-  // dataviz.jp preview: URLs in the sample data area are allowed (and normalized);
-  // reading any other URL is "your own data" and requires sign-up.
-  // Without the auth client, or for members, everything is allowed.
-  async function checkDownloadItems(items) {
-    var others = items.filter(function(item) {
-      var url = normalizeSampleUrl(item.url);
-      if (url) item.url = url;
-      return !url;
-    });
-    if (others.length === 0 || await requireAction('import_url')) return items;
-    return items.filter(function(item) {
-      return !others.includes(item);
-    });
   }
 
   function downloadNextFile(memo, item, next) {

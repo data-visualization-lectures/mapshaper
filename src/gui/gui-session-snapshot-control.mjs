@@ -81,9 +81,13 @@ export function SessionSnapshots(gui) {
       El('span').appendTo(line).html(`<span class="save-item-label">#${item.number}</span> `);
       // show snapshot size
       El('span').appendTo(line).html(` <span class="save-item-size">${item.display_size}</span>`);
-      El('span').addClass('save-menu-btn').appendTo(line).on('click', async function(e) {
-        await restoreSnapshotById(item.id, gui);
-        closeMenu(100);
+      // dataviz.jp preview: restoring a snapshot loads data that may not be a sample
+      // (snapshots are kept in this browser across sessions), so it requires sign-up
+      El('span').addClass('save-menu-btn').appendTo(line).on('click', function(e) {
+        return gated('project_load', async function() {
+          await restoreSnapshotById(item.id, gui);
+          closeMenu(100);
+        });
       }).text('restore');
       // dataviz.jp preview: exporting a snapshot file requires sign-up
       El('span').addClass('save-menu-btn').appendTo(line).on('click', function(e) {

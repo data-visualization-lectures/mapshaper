@@ -3,30 +3,57 @@
 // - a source credit line for loaded samples
 // - preview mode: state for restoring the session after sign-up (samples + command history)
 // - spacing for the preview trial bar, which is fixed to the bottom of the window
+//
+// About replaying the saved command history after sign-up:
+// The history is replayed by the console (gui.console.runMapshaperCommands()), including
+// commands that evaluate JavaScript expressions (-each, -filter, -calc, -if, -define, ...).
+// The saved state is read from this origin's localStorage, so it can only be written by
+// scripts running on this origin or by the visitor themselves (e.g. in the dev tools);
+// both can run the same expressions in the console directly. Replaying them is therefore not
+// treated as a new privilege. What the replay does not do: read files (-i, -include,
+// -require, -external), write files (-o, save-to=, -classify key; file output is also
+// skipped while replaying, see guardFileOutput()), or run generated commands (-run).
+// Sample URLs in the state are checked with DatavizAccess.normalizeSampleDataUrl().
 
-import { internal } from './gui-core';
+import { internal, mapshaper, stop } from './gui-core';
 import { GUI } from './gui-lib';
-import { setLoggingForGUI } from './gui-proxy';
+import { setLoggingForGUI, setLoggingFunctions, getLoggingFunctions } from './gui-proxy';
 import {
   PREVIEW_TOOL_ID,
   configureTrialGate,
+  getTrialGate,
+  isPreview,
+  requireAction,
   normalizeSampleUrl,
   getSampleFileName,
   buildResumeState,
   parseResumeState,
-  getReplaySteps,
+  getRestoreSteps,
+  isInlineDataCommand,
+  setReplaying,
+  getDeferredImportDecision,
+  getSampleLocale,
+  pickCatalogFileUrl,
   safeHttpsUrl
 } from './gui-dataviz-preview.mjs';
 
 var PICKER_TAG = 'dataviz-sample-picker';
 var DEFAULT_APP_URL = 'https://app.dataviz.jp';
+var DEFERRED_IMPORT_POLL_MS = 300;
 
 function getAppUrl() {
   return window.datavizAuthUrl || DEFAULT_APP_URL;
 }
 
 export function DatavizSampleControl(gui, importControl) {
-  var samples = {}; // {<file name>: {catalogId, url, source, sourceUrl}}
+  // Loaded samples, in load order. Keyed by URL (not by file name: different samples can
+  // have the same file name). Object.create(null): keys come from URLs.
+  var samples = [];          // [{catalogId, url, source, sourceUrl}]
+  var sampleIndex = Object.create(null); // {<url>: <index in samples>}
+  var loads = [];            // [{sample: <index>, entries: ['-i <name> ...']}]
+  var sampleDatasets = [];   // [<index>] -> datasets added by the sample (for the credit line)
+  var resumeSampleUrls = Object.create(null); // {<catalogId>: <url>} from the saved state
+  var restoreStarted = false;
   var lastCatalogId = null;
   var picker = null;
   var buttons = ['dvz-sample-btn', 'add-sample-btn'].map(function(id) {
@@ -35,16 +62,34 @@ export function DatavizSampleControl(gui, importControl) {
 
   gui.on('sample_imported', function(e) {
     var d = e.data || {};
-    if (!d.name || !d.url) return;
-    samples[d.name] = {
-      catalogId: d.catalogId || null,
-      url: d.url,
-      source: d.source || '',
-      sourceUrl: d.sourceUrl || ''
-    };
+    if (!d.url) return;
+    var i = sampleIndex[d.url];
+    if (i === undefined) {
+      i = samples.length;
+      sampleIndex[d.url] = i;
+      samples.push({
+        catalogId: d.catalogId || null,
+        url: d.url,
+        source: d.source || '',
+        sourceUrl: d.sourceUrl || ''
+      });
+      sampleDatasets.push([]);
+    } else if (d.catalogId) {
+      // keep the latest credit info
+      Object.assign(samples[i], {
+        catalogId: d.catalogId,
+        source: d.source || samples[i].source,
+        sourceUrl: d.sourceUrl || samples[i].sourceUrl
+      });
+    }
+    sampleDatasets[i] = sampleDatasets[i].concat(d.datasets || []);
+    if (Array.isArray(d.entries) && d.entries.length > 0) {
+      loads.push({sample: i, entries: d.entries.slice()});
+    }
     if (d.catalogId) lastCatalogId = d.catalogId;
     showCredits();
   });
+  gui.model.on('update', showCredits);
 
   configureTrialGate({
     toolId: PREVIEW_TOOL_ID,
@@ -53,8 +98,10 @@ export function DatavizSampleControl(gui, importControl) {
     getSampleId: function() { return lastCatalogId; }
   });
   document.addEventListener('dataviz-trial-resume', onTrialResume);
+  guardInlineDataCommands();
   initTrialBarSpacing(gui);
   loadPicker();
+  var deferredImport = importControl.hasDeferredImport() ? waitForResume() : null;
 
   function loadPicker() {
     if (!buttons.length || !window.customElements) return;
@@ -112,19 +159,23 @@ export function DatavizSampleControl(gui, importControl) {
     });
   }
 
+  // Credit line for the samples that still have data on the map
   function showCredits() {
     var container = document.querySelector('#mshp-main-page .map-area');
     if (!container) return;
-    var seen = {};
-    var credits = Object.keys(samples).map(function(name) {
-      return samples[name];
-    }).filter(function(o) {
+    var current = gui.model.getDatasets();
+    var seen = Object.create(null);
+    var credits = samples.filter(function(o, i) {
       if (!o.source || seen[o.source]) return false;
-      seen[o.source] = true;
-      return true;
+      var present = sampleDatasets[i].some(function(dataset) {
+        return current.includes(dataset) && dataset.layers && dataset.layers.length > 0;
+      });
+      if (present) seen[o.source] = true;
+      return present;
     });
     var el = document.getElementById('dvz-sample-credit');
     if (!el) {
+      if (!credits.length) return;
       el = document.createElement('div');
       el.id = 'dvz-sample-credit';
       el.className = 'dvz-sample-credit';
@@ -151,51 +202,76 @@ export function DatavizSampleControl(gui, importControl) {
     });
   }
 
+  // In preview, commands that add data typed into the console are stopped by the console
+  // (gate import_paste). This also stops them when they are generated by -run.
+  function guardInlineDataCommands() {
+    var cmd = mapshaper.cmd;
+    wrap('addShape', 'add-shape', 2);
+    wrap('shape', 'shape', 1);
+
+    function wrap(fname, name, optsArg) {
+      var fn = cmd && cmd[fname];
+      if (typeof fn != 'function') return;
+      cmd[fname] = function() {
+        if (isPreview() && isInlineDataCommand({name: name, options: arguments[optsArg] || {}})) {
+          requireAction('import_paste'); // shows the sign-up dialog
+          stop('Adding data from the console requires sign-up');
+        }
+        return fn.apply(this, arguments);
+      };
+    }
+  }
+
   // ---- Restore after sign-up ----
 
   function serializeState() {
-    return buildResumeState(samples, gui.session.getCommands());
+    return buildResumeState(samples, loads, gui.session.getCommands());
   }
 
   async function restoreState(raw) {
+    restoreStarted = true;
     var state = parseResumeState(raw, normalizeSampleUrl);
     if (!state) throw new Error('Invalid mapshaper preview state');
+    state.samples.forEach(function(o) {
+      if (o && o.catalogId) resumeSampleUrls[o.catalogId] = o.url;
+    });
     var loaded = 0;
     // Replayed commands print the same messages as before (e.g. "Repaired 4 intersections");
     // don't show them as popups. Errors stop the replay and are logged to the browser console.
-    internal.setLoggingFunctions(function() {
-      internal.logArgs(arguments);
-    }, quietStop, quietStop);
+    var prevLogging = getLoggingFunctions();
+    var quiet = {
+      message: function() { internal.logArgs(arguments); },
+      error: quietStop,
+      stop: quietStop
+    };
+    setLoggingFunctions(quiet.message, quiet.error, quiet.stop);
+    setReplaying(true);
     try {
-      loaded = await replay(getRestoreSteps(state), state.samples);
+      loaded = await replay(getRestoreSteps(state, internal), state.samples);
     } finally {
-      if (!document.body.classList.contains('console-open')) {
-        setLoggingForGUI(gui); // restore the default (popup) messages
-      }
+      setReplaying(false);
+      restoreLogging(quiet, prevLogging);
     }
     if (loaded === 0) throw new Error('Unable to load the sample data');
   }
 
-  function getRestoreSteps(state) {
-    var steps = getReplaySteps(state.commands, state.samples);
-    if (!steps.some(function(step) { return step.type == 'sample'; })) {
-      // no import in the history (e.g. dropped because the state was too large)
-      return Object.keys(state.samples).map(function(name) {
-        return {type: 'sample', name: name};
-      });
+  // Put back the logging functions that were set before the replay, unless they were
+  // changed during the replay (e.g. the console was opened or closed)
+  function restoreLogging(quiet, prev) {
+    var current = getLoggingFunctions();
+    if (!current || current.message !== quiet.message) return;
+    if (prev) {
+      setLoggingFunctions(prev.message, prev.error, prev.stop);
+    } else if (!gui.consoleIsOpen()) {
+      setLoggingForGUI(gui); // the default (popup) messages
     }
-    if (!steps.every(canReplay)) {
-      // commands that can't be parsed: restore the samples only
-      return steps.filter(function(step) { return step.type == 'sample'; });
-    }
-    return steps;
   }
 
-  async function replay(steps, samples) {
+  async function replay(steps, stateSamples) {
     var loaded = 0;
     for (var step of steps) {
       if (step.type == 'sample') {
-        if (await importSample(samples[step.name])) {
+        if (await importSample(stateSamples[step.sample])) {
           loaded++;
         } else {
           break; // later commands may depend on this sample
@@ -216,16 +292,6 @@ export function DatavizSampleControl(gui, importControl) {
     throw new Error(msg);
   }
 
-  function canReplay(step) {
-    if (step.type != 'commands') return true;
-    try {
-      internal.parseConsoleCommands(step.str);
-      return true;
-    } catch (e) {
-      return false;
-    }
-  }
-
   function runCommands(str) {
     return new Promise(function(resolve) {
       try {
@@ -243,9 +309,59 @@ export function DatavizSampleControl(gui, importControl) {
   // load the sample from the catalog, if nothing has been loaded yet.
   function onTrialResume(e) {
     var d = e.detail || {};
-    if (d.restored != 'sample_only' || !d.sampleId) return;
-    if (importControl.hasDataOrPendingImport()) return;
-    loadCatalogSample(d.sampleId);
+    if (deferredImport) {
+      deferredImport.onEvent(d);
+      return;
+    }
+    if (d.restored == 'sample_only' && d.sampleId && !importControl.hasDataOrPendingImport()) {
+      loadCatalogSample(d.sampleId);
+    }
+  }
+
+  // Files in the page URL (?files= / ?data_url=) when the page was opened with dvz_resume:
+  // dropped if the session is restored ('full'), loaded otherwise (no restore, the catalog
+  // sample could not be loaded, or no word from the auth client).
+  function waitForResume() {
+    var startTime = Date.now();
+    var eventDetail = null;
+    var done = false;
+    var timer = setInterval(check, DEFERRED_IMPORT_POLL_MS);
+    setTimeout(check, 0);
+
+    function check() {
+      if (done) return;
+      var gate = getTrialGate();
+      var decision = getDeferredImportDecision({
+        gate: !!gate,
+        event: eventDetail,
+        restoring: restoreStarted,
+        preview: isPreview(),
+        resumeInUrl: new URLSearchParams(window.location.search).has('dvz_resume'),
+        elapsed: Date.now() - startTime
+      });
+      if (decision == 'wait') return;
+      done = true;
+      clearInterval(timer);
+      deferredImport = null;
+      if (decision == 'discard') {
+        importControl.releaseDeferredImport(false);
+      } else if (decision == 'sample') {
+        var sampleId = eventDetail.sampleId;
+        Promise.resolve(importControl.hasDataOrPendingImport() ? false : loadCatalogSample(sampleId))
+          .then(function(ok) {
+            importControl.releaseDeferredImport(!ok);
+          });
+      } else {
+        importControl.releaseDeferredImport(true);
+      }
+    }
+
+    return {
+      onEvent: function(detail) {
+        eventDetail = detail;
+        check();
+      }
+    };
   }
 
   async function loadCatalogSample(catalogId) {
@@ -263,7 +379,10 @@ export function DatavizSampleControl(gui, importControl) {
     var compatible = tools.some(function(token) {
       return String(token).split('/')[0] == PREVIEW_TOOL_ID;
     });
-    var url = compatible ? normalizeSampleUrl(entry.fileUrl) : null;
+    // the variant loaded before sign-up is known if the saved state was read
+    var fileUrl = compatible ? pickCatalogFileUrl(entry, getSampleLocale(),
+      resumeSampleUrls[catalogId] || null, normalizeSampleUrl) : null;
+    var url = fileUrl ? normalizeSampleUrl(fileUrl) : null;
     if (!url || importControl.hasDataOrPendingImport()) return false;
     return importSample({
       url: url,

@@ -34,16 +34,21 @@ function getImportOpts(manifest) {
   } else {
     opts.files = [];
   }
-  // dataviz.jp preview: when returning from sign-up (dvz_resume), the session is restored
-  // from the saved state, so don't load the files in the URL
+  // dataviz.jp preview: when returning from sign-up (dvz_resume), the session may be
+  // restored from the saved state. The files in the URL are held until that is known
+  // (dropped if the session was restored, loaded otherwise; see DatavizSampleControl).
   var resuming = !!vars.dvz_resume;
-  if (vars.files && !resuming) {
-    opts.files = opts.files.concat(vars.files.split(','));
+  if (vars.files) {
+    if (resuming) {
+      opts.deferred_files = vars.files.split(',');
+    } else {
+      opts.files = opts.files.concat(vars.files.split(','));
+    }
   }
   // ?data_url=<url> (dataviz.jp convention): import one file with default options.
   // Sample URLs are normalized; other URLs are checked by the preview gate before loading.
-  if (typeof vars.data_url == 'string' && vars.data_url && !resuming) {
-    opts.data_url = normalizeSampleUrl(vars.data_url) || vars.data_url;
+  if (typeof vars.data_url == 'string' && vars.data_url) {
+    opts[resuming ? 'deferred_data_url' : 'data_url'] = normalizeSampleUrl(vars.data_url) || vars.data_url;
   }
   if (manifest.catalog) {
     opts.catalog = manifest.catalog;
