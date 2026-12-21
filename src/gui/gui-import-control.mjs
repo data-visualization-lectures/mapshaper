@@ -4,6 +4,7 @@ import { El } from './gui-el';
 import { SimpleButton } from './gui-elements';
 import { GUI } from './gui-lib';
 import { importSessionData } from './gui-session-snapshot-control.mjs';
+import { gated, normalizeSampleUrl, getSampleFileName, checkDownloadItems } from './gui-dataviz-preview.mjs';
 
 // @cb function(<FileList>)
 function DropControl(gui, el, cb) {
@@ -49,11 +50,15 @@ function DropControl(gui, el, cb) {
       });
     }
     files = files.filter(Boolean);
-    if (files.length) {
-      cb(files);
-    } else {
-      gui.alert('Pasted content could not be imported.');
-    }
+    // dataviz.jp preview: pasting your own data requires sign-up
+    // (clipboard contents are read above, while the event is active)
+    gated('import_paste', function() {
+      if (files.length) {
+        cb(files);
+      } else {
+        gui.alert('Pasted content could not be imported.');
+      }
+    });
   }
   function block(e) {
     e.preventDefault();
@@ -79,7 +84,11 @@ function pastedTextToFile(str) {
 // @cb function(<FileList>)
 function FileChooser(el, cb) {
   var btn = El(el).on('click', function() {
-    input.el.click();
+    // dataviz.jp preview: choosing your own files requires sign-up
+    // (synchronous when allowed, so the file dialog still opens)
+    gated('import_file', function() {
+      input.el.click();
+    });
   });
   var input = El('form')
     .addClass('file-control').appendTo('body')
@@ -111,6 +120,12 @@ export function ImportControl(gui, opts) {
   var useQuickView = false;
   var queuedFiles = [];
   var manifestFiles = opts.files || [];
+  var initialDataUrl = opts.data_url || null;
+  // dataviz.jp preview: ?files= / ?data_url= of a page opened with dvz_resume are held
+  // until it is known whether the session is restored (see releaseDeferredImport())
+  var deferredFiles = opts.deferred_files || [];
+  var deferredDataUrl = opts.deferred_data_url || null;
+  var pendingDownloads = 0;
   var catalog;
 
   if (opts.catalog) {
@@ -174,13 +189,91 @@ export function ImportControl(gui, opts) {
     }
   }
 
+  // Download a sample file (e.g. from the dataviz.jp sample picker) and import it.
+  // @info.name  file name to use (keeps the .topojson/.geojson extension)
+  // @info.quick  import with default options, skipping the import dialog
+  // Resolves to true if a dataset was added.
+  function importSampleFromUrl(url, info) {
+    info = info || {};
+    var item = {
+      name: url,
+      url: url,
+      basename: info.name || getSampleFileName(url) || GUI.getUrlFilename(url)
+    };
+    var datasetsBefore = model.getDatasets().slice();
+    var historyBefore = gui.session.getCommands().length;
+    return downloadItems([item], !!info.quick).then(function() {
+      var datasets = model.getDatasets().filter(function(dataset) {
+        return !datasetsBefore.includes(dataset);
+      });
+      var ok = datasets.length > 0;
+      var sampleUrl = ok ? normalizeSampleUrl(item.url) : null;
+      if (sampleUrl) {
+        gui.dispatchEvent('sample_imported', Object.assign({}, info, {
+          name: item.basename,
+          url: sampleUrl,
+          datasets: datasets,
+          // history entries added by this import ("-i <name>"; files in a zip file
+          // have their own names)
+          entries: gui.session.getCommands().slice(historyBefore).filter(function(cmd) {
+            return /^-i\s/.test(cmd);
+          })
+        }));
+      }
+      return ok;
+    });
+  }
+  this.importSampleFromUrl = importSampleFromUrl;
+
+  // true if data has been loaded or is being downloaded
+  // (files held for dvz_resume are not counted)
+  this.hasDataOrPendingImport = function() {
+    return !model.isEmpty() || pendingDownloads > 0 || manifestFiles.length > 0 || !!initialDataUrl;
+  };
+
+  this.hasDeferredImport = function() {
+    return deferredFiles.length > 0 || !!deferredDataUrl;
+  };
+
+  // @load true: import the held files (the preview gate still checks the URLs);
+  //   false: drop them (the session has been restored)
+  this.releaseDeferredImport = function(load) {
+    var files = deferredFiles;
+    var dataUrl = deferredDataUrl;
+    deferredFiles = [];
+    deferredDataUrl = null;
+    if (!load || !files.length && !dataUrl) return;
+    manifestFiles = manifestFiles.concat(files);
+    initialDataUrl = initialDataUrl || dataUrl;
+    if (gui.getMode() == 'import') {
+      gui.container.removeClass('splash-screen');
+      loadInitialFiles();
+    } else {
+      gui.enterMode('import');
+    }
+  };
+
   function turnOn() {
+    if (!loadInitialFiles() && model.isEmpty()) {
+      gui.container.addClass('splash-screen');
+    }
+  }
+
+  // Returns true if files from the page URL (or the manifest) are being loaded
+  function loadInitialFiles() {
     if (manifestFiles.length > 0) {
       downloadFiles(manifestFiles, true);
       manifestFiles = [];
-    } else if (model.isEmpty()) {
-      gui.container.addClass('splash-screen');
+      initialDataUrl = null;
+      return true;
     }
+    if (initialDataUrl) {
+      // ?data_url= (quick view)
+      importSampleFromUrl(initialDataUrl, {quick: true});
+      initialDataUrl = null;
+      return true;
+    }
+    return false;
   }
 
   function turnOff() {
@@ -248,11 +341,11 @@ export function ImportControl(gui, opts) {
     });
   }
 
-  async function receiveFiles(files) {
+  async function receiveFiles(files, quick) {
     var names = getFileNames(files);
     var expanded = [];
     if (files.length === 0) return;
-    useQuickView = importTotal === 0 && (opts.quick_view || overQuickView);
+    useQuickView = quick === true || importTotal === 0 && (opts.quick_view || overQuickView);
     try {
       expanded = await expandFiles(files);
     } catch(e) {
@@ -412,16 +505,33 @@ export function ImportControl(gui, opts) {
   }
 
   function downloadFiles(paths) {
-    var items = prepFilesForDownload(paths);
-    utils.reduceAsync(items, [], downloadNextFile, function(err, files) {
-      if (err) {
-        gui.alert(err);
-      } else if (!files.length) {
+    return downloadItems(prepFilesForDownload(paths), false);
+  }
+
+  // Resolves when the downloaded files have been received (and imported, in quick view)
+  async function downloadItems(items, quick) {
+    pendingDownloads++;
+    try {
+      items = await checkDownloadItems(items);
+      var files = await new Promise(function(resolve) {
+        utils.reduceAsync(items, [], downloadNextFile, function(err, files) {
+          if (err) {
+            gui.alert(err);
+            resolve(null);
+          } else {
+            resolve(files);
+          }
+        });
+      });
+      if (!files) return;
+      if (!files.length) {
         gui.clearMode();
       } else {
-        receiveFiles(files);
+        await receiveFiles(files, quick);
       }
-    });
+    } finally {
+      pendingDownloads--;
+    }
   }
 
   function downloadNextFile(memo, item, next) {

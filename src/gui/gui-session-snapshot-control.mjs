@@ -1,6 +1,7 @@
 import { El } from './gui-el';
 import { internal, stop } from './gui-core';
 import { saveBlobToLocalFile, saveBlobToSelectedFile } from './gui-save';
+import { gated } from './gui-dataviz-preview.mjs';
 
 var idb = require('idb-keyval');
 // https://github.com/jakearchibald/idb
@@ -80,18 +81,25 @@ export function SessionSnapshots(gui) {
       El('span').appendTo(line).html(`<span class="save-item-label">#${item.number}</span> `);
       // show snapshot size
       El('span').appendTo(line).html(` <span class="save-item-size">${item.display_size}</span>`);
-      El('span').addClass('save-menu-btn').appendTo(line).on('click', async function(e) {
-        await restoreSnapshotById(item.id, gui);
-        closeMenu(100);
+      // dataviz.jp preview: restoring a snapshot loads data that may not be a sample
+      // (snapshots are kept in this browser across sessions), so it requires sign-up
+      El('span').addClass('save-menu-btn').appendTo(line).on('click', function(e) {
+        return gated('project_load', async function() {
+          await restoreSnapshotById(item.id, gui);
+          closeMenu(100);
+        });
       }).text('restore');
-      El('span').addClass('save-menu-btn').appendTo(line).on('click', async function(e) {
-        var obj = await idb.get(item.id);
-        await internal.applyCompression(obj, {consume: true});
-        var buf = internal.pack(obj);
-        // choose output filename and directory every time
-        // saveBlobToLocalFile('mapshaper_snapshot.msx', new Blob([buf]));
-        var fileName = `snapshot-${String(item.number).padStart(2, '0')}.msx`;
-        saveBlobToSelectedFile(fileName, new Blob([buf]), function() {});
+      // dataviz.jp preview: exporting a snapshot file requires sign-up
+      El('span').addClass('save-menu-btn').appendTo(line).on('click', function(e) {
+        return gated('export_data', async function() {
+          var obj = await idb.get(item.id);
+          await internal.applyCompression(obj, {consume: true});
+          var buf = internal.pack(obj);
+          // choose output filename and directory every time
+          // saveBlobToLocalFile('mapshaper_snapshot.msx', new Blob([buf]));
+          var fileName = `snapshot-${String(item.number).padStart(2, '0')}.msx`;
+          saveBlobToSelectedFile(fileName, new Blob([buf]), function() {});
+        });
       }).text('export');
       El('span').addClass('save-menu-btn').appendTo(line).on('click', async function(e) {
         await removeSnapshotById(item.id);

@@ -11,6 +11,8 @@ import { GuiInstance } from './gui-instance';
 import { onload } from './dom-utils';
 import { GUI } from './gui-lib';
 import { El } from './gui-el';
+import { DatavizSampleControl } from './gui-dataviz-samples.mjs';
+import { isPreview, normalizeSampleUrl } from './gui-dataviz-preview.mjs';
 
 onload(function() {
   if (!GUI.browserIsSupported()) {
@@ -32,8 +34,21 @@ function getImportOpts(manifest) {
   } else {
     opts.files = [];
   }
+  // dataviz.jp preview: when returning from sign-up (dvz_resume), the session may be
+  // restored from the saved state. The files in the URL are held until that is known
+  // (dropped if the session was restored, loaded otherwise; see DatavizSampleControl).
+  var resuming = !!vars.dvz_resume;
   if (vars.files) {
-    opts.files = opts.files.concat(vars.files.split(','));
+    if (resuming) {
+      opts.deferred_files = vars.files.split(',');
+    } else {
+      opts.files = opts.files.concat(vars.files.split(','));
+    }
+  }
+  // ?data_url=<url> (dataviz.jp convention): import one file with default options.
+  // Sample URLs are normalized; other URLs are checked by the preview gate before loading.
+  if (typeof vars.data_url == 'string' && vars.data_url) {
+    opts[resuming ? 'deferred_data_url' : 'data_url'] = normalizeSampleUrl(vars.data_url) || vars.data_url;
   }
   if (manifest.catalog) {
     opts.catalog = manifest.catalog;
@@ -62,17 +77,20 @@ var startEditing = function() {
   new AlertControl(gui);
   new RepairControl(gui);
   new SimplifyControl(gui);
-  new ImportControl(gui, importOpts);
+  var importControl = new ImportControl(gui, importOpts);
   new ExportControl(gui);
   new LayerControl(gui);
   gui.console = new Console(gui);
+  new DatavizSampleControl(gui, importControl);
 
   startEditing = function() {};
 
   window.addEventListener('beforeunload', function(e) {
     // don't prompt if there are no datasets (this means the last layer was deleted,
     // hitting the 'cancel' button would leave the interface in a bad state)
-    if (gui.session.unsavedChanges() && !gui.model.isEmpty()) {
+    // dataviz.jp preview: work can't be exported anyway, and leaving for sign-up
+    // keeps the session (restored after sign-up), so don't prompt
+    if (gui.session.unsavedChanges() && !gui.model.isEmpty() && !isPreview()) {
       e.returnValue = 'There are unsaved changes.';
       e.preventDefault();
     }

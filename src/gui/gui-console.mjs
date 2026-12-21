@@ -1,4 +1,5 @@
-import { setLoggingForGUI } from './gui-proxy';
+import { setLoggingForGUI, setLoggingFunctions } from './gui-proxy';
+import { gated, isInlineDataCommand } from './gui-dataviz-preview.mjs';
 import { internal, utils, message, UserError } from './gui-core';
 import { El } from './gui-el';
 import { setDisplayProjection } from './gui-dynamic-crs';
@@ -79,7 +80,7 @@ export function Console(gui) {
       // TODO: find a solution for logging problem when switching between multiple
       // gui instances with the console open. E.g. console could close
       // when an instance loses focus.
-      internal.setLoggingFunctions(consoleMessage, consoleError, consoleStop);
+      setLoggingFunctions(consoleMessage, consoleError, consoleStop);
       gui.container.addClass('console-open');
       el.show();
       gui.dispatchEvent('resize');
@@ -393,6 +394,19 @@ export function Console(gui) {
       return done(e, {});
     }
     if (commands.length === 0) return done();
+    // dataviz.jp preview: adding data typed into the console (e.g. -add-shape geojson=)
+    // is "your own data", like pasting it; it requires sign-up
+    if (commands.some(isInlineDataCommand)) {
+      return gated('import_paste', function() {
+        runParsedCommands(str, commands, done);
+      }, function() {
+        done(); // stopped by the gate (the sign-up dialog is shown)
+      });
+    }
+    runParsedCommands(str, commands, done);
+  }
+
+  function runParsedCommands(str, commands, done) {
     applyParsedCommands(commands, function(err, flags) {
       if (!err) {
         str = internal.standardizeConsoleCommands(str);

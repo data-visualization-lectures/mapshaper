@@ -115,6 +115,7 @@
 			<div class="file-list"></div>
 			<div>
 				<div id="add-file-btn" class="dialog-btn btn">ファイルの追加</div>
+				<div id="add-sample-btn" class="dialog-btn btn hidden">サンプルデータ</div>
 				<!-- <div id="add-empty-btn" class="dialog-btn btn">Empty layer</div> -->
 			</div>
 		</div>
@@ -258,6 +259,7 @@
 			<h4>ここにファイルを「ドラッグ&ドロップ」もしくは「ペースト」するか、ファイル・ダイアログから<span class="inline-btn btn" id="file-selection-btn"><span class="label-text">選択</span></span>します。</h4>
 			<div class="subtitle">Shapefile、GeoJSON、TopoJSON、KML、CSVファイルをサポートしています。</div>
 			<div class="subtitle">ファイルは gzipped や zip などの形式で圧縮されていても大丈夫です。</div>
+			<div class="dvz-sample-row"><span id="dvz-sample-btn" class="btn dialog-btn hidden">サンプルデータで試す</span></div>
 		</div>
 		<div class="spacer"></div>
 		<div id="import-quick-drop" class="drop-area">
@@ -337,6 +339,13 @@ apply to TopoJSON files.</div></div></div></div> -->
 
 <script src="js/basemap.js" type="text/javascript"></script>
 <script src="js/modules.js" type="text/javascript"></script>
+<script>
+	// dataviz.jp: signed-out visitors can try mapshaper with sample data (preview mode).
+	// Only takes effect on hosts enabled in dataviz-auth-client.js (DV_ANON_PREVIEW_HOSTS).
+	window.DATAVIZ_HEADER_CONFIG = Object.assign({}, window.DATAVIZ_HEADER_CONFIG, {
+		anonymousPreview: { toolId: 'mapshaper', version: 1 }
+	});
+</script>
 <script src="https://auth.dataviz.jp/lib/supabase.js"></script>
 <script src="https://auth.dataviz.jp/lib/dataviz-auth-client.js"></script>
 <script src="js/mapshaper.js" type="text/javascript"></script>

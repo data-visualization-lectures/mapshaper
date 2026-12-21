@@ -1465,3 +1465,45 @@ div.basemap-style-btn.active img {
 .simplify-control .clicktext:focus {
 	background: #fff;
 }
+
+/* --- dataviz.jp sample data / preview mode ---------- */
+
+#splash-screen .dvz-sample-row {
+	margin-top: 14px;
+}
+
+#splash-screen #dvz-sample-btn {
+	font-size: 14px;
+	padding: 6px 14px;
+}
+
+#dvz-sample-btn.hidden,
+#add-sample-btn.hidden {
+	display: none;
+}
+
+.dvz-sample-credit {
+	z-index: 1;
+	position: absolute;
+	bottom: 7px;
+	right: 7px;
+	max-width: 60%;
+	padding: 2px 5px;
+	font-size: 11px;
+	color: #444;
+	background: rgba(255,255,255,0.75);
+}
+
+.dvz-sample-credit a {
+	color: #10699b;
+}
+
+/* the preview trial bar is fixed to the bottom of the window (see gui-dataviz-samples.mjs) */
+body.dvz-trial-bar .main-area {
+	bottom: var(--dvz-trial-bar-height, 0px);
+}
+
+/* keep the source credit clear of the basemap's attribution (bottom right) */
+.basemap-on .dvz-sample-credit {
+	bottom: 30px;
+}
