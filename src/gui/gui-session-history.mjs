@@ -87,6 +87,11 @@ export function SessionHistory(gui) {
     }
   };
 
+  // copy of the recorded commands (used to restore a dataviz.jp preview session after sign-up)
+  this.getCommands = function() {
+    return commands.slice();
+  };
+
   this.toCommandLineString = function() {
     var str = commands.join(' \\\n  ');
     return 'mapshaper ' + str;

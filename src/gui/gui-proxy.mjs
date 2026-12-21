@@ -1,6 +1,7 @@
 import { saveZipFile, saveFilesToServer, saveBlobToLocalFile } from './gui-save';
 import { internal, utils, cli, stop } from './gui-core';
 import { GUI } from './gui-lib';
+import { gated, getExportAction } from './gui-dataviz-preview.mjs';
 
 // replace default error, stop and message functions
 export function setLoggingForGUI(gui) {
@@ -26,11 +27,24 @@ export function setLoggingForGUI(gui) {
 
 export function WriteFilesProxy(gui) {
   // replace CLI version of writeFiles()
+  // All file output (export dialog, console -o, -info save-to, ...) goes through here.
+  // dataviz.jp preview: exporting requires sign-up. When blocked, finish without an error
+  // (the sign-up dialog is already shown).
   internal.replaceWriteFiles(function(files, opts, done) {
-    var filename;
     if (!utils.isArray(files) || files.length === 0) {
       done("Nothing to export");
-    } else if (GUI.canSaveToServer() && !opts.save_to_download_folder) {
+      return;
+    }
+    gated(getExportAction(files), function() {
+      writeFiles(files, opts, done);
+    }, function() {
+      done();
+    });
+  });
+
+  function writeFiles(files, opts, done) {
+    var filename;
+    if (GUI.canSaveToServer() && !opts.save_to_download_folder) {
       var paths = internal.getOutputPaths(utils.pluck(files, 'filename'), opts);
       var data = utils.pluck(files, 'content');
       saveFilesToServer(paths, data, function(err) {
@@ -54,7 +68,7 @@ export function WriteFilesProxy(gui) {
       filename = internal.getCommonFileBase(utils.pluck(files, 'filename')) || "output";
       saveZipFile(filename + ".zip", files, done);
     }
-  });
+  }
 }
 
 // Replaces functions for reading from files with functions that try to match

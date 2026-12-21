@@ -1357,6 +1357,273 @@
     }, 400);
   }
 
+  // Glue between the mapshaper web UI and the dataviz.jp preview mode
+  // (window.DatavizTrialGate / window.DatavizAccess, defined by dataviz-auth-client.js).
+  //
+  // Signed-out visitors on a preview-enabled host can try mapshaper with catalog samples.
+  // Loading their own data and exporting are stopped by the gate, which shows a sign-up dialog.
+  // Members (and pages where the auth client failed to load) are not affected: when the gate
+  // allows an action, the action runs synchronously, so user-gesture APIs such as
+  // showSaveFilePicker() keep working.
+  //
+  // This module has no imports, so the pure helpers can be unit tested in node.
+
+  var PREVIEW_TOOL_ID = 'mapshaper';
+  var RESUME_STATE_VERSION = 1;
+  var RESUME_STATE_MAX_BYTES = 100 * 1024;
+  var MAX_RESUME_COMMANDS = 500;
+  var MAX_COMMAND_LENGTH = 20000;
+  var MAX_SAMPLES = 20;
+
+  // Commands that are never replayed after sign-up (they read or write files)
+  var NON_REPLAYABLE_COMMANDS = ['i', 'o', 'include', 'require', 'external'];
+
+  function getWindow() {
+    return typeof window != 'undefined' ? window : null;
+  }
+
+  function getTrialGate() {
+    var win = getWindow();
+    var gate = win && win.DatavizTrialGate;
+    return gate && typeof gate.guard == 'function' ? gate : null;
+  }
+
+  function getAccess() {
+    var win = getWindow();
+    return win && win.DatavizAccess || null;
+  }
+
+  function isPreview() {
+    var gate = getTrialGate();
+    try {
+      return !!(gate && typeof gate.isPreview == 'function' && gate.isPreview());
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // Runs @run if the gate allows @action; otherwise calls @onBlocked (optional).
+  // When allowed without waiting (members, no auth client), @run is called synchronously
+  // and its return value is returned.
+  // While the access state is still pending, the gate may decide later; in that case
+  // a Promise is returned.
+  function gated(action, run, onBlocked) {
+    var gate = getTrialGate();
+    if (!gate) return run();
+    var ran = false;
+    var result;
+    var retn = gate.guard(action, function() {
+      ran = true;
+      result = run();
+      return result;
+    })();
+    if (ran) return result;
+    if (retn && typeof retn.then == 'function') {
+      return retn.then(function(val) {
+        if (!ran && onBlocked) onBlocked();
+        return val;
+      });
+    }
+    if (onBlocked) onBlocked();
+    return undefined;
+  }
+
+  // Resolves to true if @action may continue (always true without the auth client)
+  function requireAction(action) {
+    var gate = getTrialGate();
+    if (!gate || typeof gate.require != 'function') return Promise.resolve(true);
+    return Promise.resolve(gate.require(action)).then(function(ok) { return !!ok; }, function() { return false; });
+  }
+
+  // Returns a normalized URL if @url points to the sample data area (see
+  // DatavizAccess.normalizeSampleDataUrl), else null.
+  // Without the auth client, returns null (callers then fall back to requireAction(),
+  // which allows everything).
+  function normalizeSampleUrl(url) {
+    var access = getAccess();
+    if (!access || typeof access.normalizeSampleDataUrl != 'function') return null;
+    try {
+      return access.normalizeSampleDataUrl(url) || null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // Gate action for files written by the export dialog or the console (-o, -info save-to, ...)
+  function getExportAction(files) {
+    var names = (files || []).map(function(f) { return f && f.filename || ''; });
+    var allSvg = names.length > 0 && names.every(function(name) { return /\.svg$/i.test(name); });
+    return allSvg ? 'export_image' : 'export_data';
+  }
+
+  function getExportActionForFormat(format) {
+    return String(format || '').toLowerCase() == 'svg' ? 'export_image' : 'export_data';
+  }
+
+  function configureTrialGate(opts) {
+    var gate = getTrialGate();
+    if (!gate || typeof gate.configure != 'function') return false;
+    gate.configure(opts);
+    return true;
+  }
+
+  // File name for a sample URL, e.g. https://app.dataviz.jp/data/geo/japan.topojson -> japan.topojson
+  function getSampleFileName(url) {
+    var path;
+    try {
+      path = new URL(url).pathname;
+    } catch (e) {
+      return null;
+    }
+    var name = path.split('/').pop() || '';
+    try {
+      name = decodeURIComponent(name);
+    } catch (e) {
+      // keep encoded name
+    }
+    // keep the name usable as a console token and as a file name
+    name = name.replace(/[\s'"\\/]+/g, '_');
+    return name || null;
+  }
+
+  // ---- Command replay (restore after sign-up) ----
+
+  // Split a command string into raw tokens; quoted strings are kept intact (with quotes),
+  // so that e.g. -each 'x = "-o"' is not mistaken for an -o command.
+  function splitRawTokens(str) {
+    var rxp = /(?:[^'"\s]+|'(?:\\'|[^'])*?'|"(?:\\"|[^"])*?")+/g;
+    return String(str || '').match(rxp) || [];
+  }
+
+  function getCommandName(token) {
+    var match = /^-([a-z][a-z0-9-]*)$/i.exec(token);
+    return match ? match[1].toLowerCase() : null;
+  }
+
+  // Removes the parts of a console command string that must not be replayed:
+  // -o (and other file commands) and any command with a save-to= option.
+  // Returns the remaining command string ('' if nothing is left).
+  function filterReplayCommand(str) {
+    var tokens = splitRawTokens(str);
+    var segments = [];
+    var current = null;
+    tokens.forEach(function(token) {
+      if (getCommandName(token) || !current) {
+        current = [];
+        segments.push(current);
+      }
+      current.push(token);
+    });
+    return segments.filter(function(seg) {
+      var name = getCommandName(seg[0]);
+      if (!name) return false; // tokens before the first command
+      if (NON_REPLAYABLE_COMMANDS.includes(name)) return false;
+      return !seg.some(function(token) { return /^save-to=/i.test(token); });
+    }).map(function(seg) {
+      return seg.join(' ');
+    }).join(' ');
+  }
+
+  // Returns the sample name of an "-i <name>" history entry, or null
+  function findImportedSample(cmd, samples) {
+    var names = Object.keys(samples || {});
+    for (var i=0; i<names.length; i++) {
+      var prefix = '-i ' + names[i];
+      if (cmd == prefix || cmd.indexOf(prefix + ' ') === 0) return names[i];
+    }
+    return null;
+  }
+
+  // Converts history entries into a replay plan:
+  // [{type: 'sample', name}, {type: 'commands', str}]
+  function getReplaySteps(commands, samples) {
+    var steps = [];
+    (commands || []).forEach(function(cmd) {
+      var name;
+      if (/^-i(\s|$)/.test(cmd)) {
+        name = findImportedSample(cmd, samples);
+        if (name) steps.push({type: 'sample', name: name});
+        return;
+      }
+      var str = filterReplayCommand(cmd);
+      if (str) steps.push({type: 'commands', str: str});
+    });
+    return steps;
+  }
+
+  function utf8Length(str) {
+    if (typeof TextEncoder == 'function') return new TextEncoder().encode(str).length;
+    return unescape(encodeURIComponent(str)).length;
+  }
+
+  function cleanString(val, maxLen) {
+    return typeof val == 'string' && val.length <= maxLen ? val : '';
+  }
+
+  // @samples {<name>: {catalogId, url, source, sourceUrl}}
+  // @commands array of session history entries
+  function buildResumeState(samples, commands, maxBytes) {
+    var state = {
+      v: RESUME_STATE_VERSION,
+      samples: Object.assign({}, samples || {}),
+      commands: (commands || []).slice()
+    };
+    if (state.commands.length > MAX_RESUME_COMMANDS) {
+      state.commands = state.commands.filter(function(cmd) { return /^-i(\s|$)/.test(cmd); });
+    }
+    maxBytes = maxBytes || RESUME_STATE_MAX_BYTES;
+    // Too large: dropping some commands would replay a different sequence, so keep
+    // only the sample imports (and then nothing but the sample list).
+    if (utf8Length(JSON.stringify(state)) > maxBytes) {
+      state.commands = state.commands.filter(function(cmd) { return /^-i(\s|$)/.test(cmd); });
+    }
+    if (utf8Length(JSON.stringify(state)) > maxBytes) {
+      state.commands = [];
+    }
+    return state;
+  }
+
+  // Validates a state read back from localStorage (untrusted).
+  // @normalizeUrl function(url) -> normalized sample URL or null
+  // Returns {samples, commands} or null
+  function parseResumeState(state, normalizeUrl) {
+    if (!state || typeof state != 'object' || state.v !== RESUME_STATE_VERSION) return null;
+    if (!state.samples || typeof state.samples != 'object' || Array.isArray(state.samples)) return null;
+    var samples = {};
+    var count = 0;
+    Object.keys(state.samples).forEach(function(name) {
+      var o = state.samples[name];
+      if (count >= MAX_SAMPLES || !o || typeof o != 'object') return;
+      if (!/^[^\s'"\\/]{1,200}$/.test(name)) return;
+      var url = typeof o.url == 'string' ? normalizeUrl(o.url) : null;
+      if (!url || getSampleFileName(url) === null) return;
+      samples[name] = {
+        catalogId: /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(o.catalogId || '') ? o.catalogId : null,
+        url: url,
+        source: cleanString(o.source, 500),
+        sourceUrl: cleanString(o.sourceUrl, 2000)
+      };
+      count++;
+    });
+    if (count === 0) return null;
+    var commands = Array.isArray(state.commands) ? state.commands : [];
+    commands = commands.filter(function(cmd) {
+      return typeof cmd == 'string' && cmd.length > 0 && cmd.length <= MAX_COMMAND_LENGTH;
+    }).slice(0, MAX_RESUME_COMMANDS);
+    return {samples: samples, commands: commands};
+  }
+
+  // Returns an https URL string (for a credit link), or null
+  function safeHttpsUrl(str) {
+    if (typeof str != 'string' || !str) return null;
+    try {
+      var url = new URL(str);
+      return url.protocol == 'https:' && !url.username && !url.password ? url.href : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
   var idb = require('idb-keyval');
   // https://github.com/jakearchibald/idb
   // https://github.com/jakearchibald/idb-keyval
@@ -1439,14 +1706,17 @@
           await restoreSnapshotById(item.id, gui);
           closeMenu(100);
         }).text('restore');
-        El('span').addClass('save-menu-btn').appendTo(line).on('click', async function(e) {
-          var obj = await idb.get(item.id);
-          await internal.applyCompression(obj, {consume: true});
-          var buf = internal.pack(obj);
-          // choose output filename and directory every time
-          // saveBlobToLocalFile('mapshaper_snapshot.msx', new Blob([buf]));
-          var fileName = `snapshot-${String(item.number).padStart(2, '0')}.msx`;
-          saveBlobToSelectedFile(fileName, new Blob([buf]), function() {});
+        // dataviz.jp preview: exporting a snapshot file requires sign-up
+        El('span').addClass('save-menu-btn').appendTo(line).on('click', function(e) {
+          return gated('export_data', async function() {
+            var obj = await idb.get(item.id);
+            await internal.applyCompression(obj, {consume: true});
+            var buf = internal.pack(obj);
+            // choose output filename and directory every time
+            // saveBlobToLocalFile('mapshaper_snapshot.msx', new Blob([buf]));
+            var fileName = `snapshot-${String(item.number).padStart(2, '0')}.msx`;
+            saveBlobToSelectedFile(fileName, new Blob([buf]), function() {});
+          });
         }).text('export');
         El('span').addClass('save-menu-btn').appendTo(line).on('click', async function(e) {
           await removeSnapshotById(item.id);
@@ -1781,11 +2051,15 @@
         });
       }
       files = files.filter(Boolean);
-      if (files.length) {
-        cb(files);
-      } else {
-        gui.alert('Pasted content could not be imported.');
-      }
+      // dataviz.jp preview: pasting your own data requires sign-up
+      // (clipboard contents are read above, while the event is active)
+      gated('import_paste', function() {
+        if (files.length) {
+          cb(files);
+        } else {
+          gui.alert('Pasted content could not be imported.');
+        }
+      });
     }
     function block(e) {
       e.preventDefault();
@@ -1811,7 +2085,11 @@
   // @cb function(<FileList>)
   function FileChooser(el, cb) {
     var btn = El(el).on('click', function() {
-      input.el.click();
+      // dataviz.jp preview: choosing your own files requires sign-up
+      // (synchronous when allowed, so the file dialog still opens)
+      gated('import_file', function() {
+        input.el.click();
+      });
     });
     var input = El('form')
       .addClass('file-control').appendTo('body')
@@ -1843,6 +2121,8 @@
     var useQuickView = false;
     var queuedFiles = [];
     var manifestFiles = opts.files || [];
+    var initialDataUrl = opts.data_url || null;
+    var pendingDownloads = 0;
     var catalog;
 
     if (opts.catalog) {
@@ -1906,10 +2186,46 @@
       }
     }
 
+    // Download a sample file (e.g. from the dataviz.jp sample picker) and import it.
+    // @info.name  file name to use (keeps the .topojson/.geojson extension)
+    // @info.quick  import with default options, skipping the import dialog
+    // Resolves to true if a dataset was added.
+    function importSampleFromUrl(url, info) {
+      info = info || {};
+      var item = {
+        name: url,
+        url: url,
+        basename: info.name || getSampleFileName(url) || GUI.getUrlFilename(url)
+      };
+      var countBefore = model.getDatasets().length;
+      return downloadItems([item], !!info.quick).then(function() {
+        var ok = model.getDatasets().length > countBefore;
+        var sampleUrl = ok ? normalizeSampleUrl(item.url) : null;
+        if (sampleUrl) {
+          gui.dispatchEvent('sample_imported', Object.assign({}, info, {
+            name: item.basename,
+            url: sampleUrl
+          }));
+        }
+        return ok;
+      });
+    }
+    this.importSampleFromUrl = importSampleFromUrl;
+
+    // true if data has been loaded or is being downloaded
+    this.hasDataOrPendingImport = function() {
+      return !model.isEmpty() || pendingDownloads > 0 || manifestFiles.length > 0 || !!initialDataUrl;
+    };
+
     function turnOn() {
       if (manifestFiles.length > 0) {
         downloadFiles(manifestFiles, true);
         manifestFiles = [];
+        initialDataUrl = null;
+      } else if (initialDataUrl) {
+        // ?data_url= (quick view)
+        importSampleFromUrl(initialDataUrl, {quick: true});
+        initialDataUrl = null;
       } else if (model.isEmpty()) {
         gui.container.addClass('splash-screen');
       }
@@ -1980,11 +2296,11 @@
       });
     }
 
-    async function receiveFiles(files) {
+    async function receiveFiles(files, quick) {
       var names = getFileNames(files);
       var expanded = [];
       if (files.length === 0) return;
-      useQuickView = importTotal === 0 && (opts.quick_view || overQuickView);
+      useQuickView = quick === true || importTotal === 0 && (opts.quick_view || overQuickView);
       try {
         expanded = await expandFiles(files);
       } catch(e) {
@@ -2144,15 +2460,47 @@
     }
 
     function downloadFiles(paths) {
-      var items = prepFilesForDownload(paths);
-      utils$1.reduceAsync(items, [], downloadNextFile, function(err, files) {
-        if (err) {
-          gui.alert(err);
-        } else if (!files.length) {
+      return downloadItems(prepFilesForDownload(paths), false);
+    }
+
+    // Resolves when the downloaded files have been received (and imported, in quick view)
+    async function downloadItems(items, quick) {
+      pendingDownloads++;
+      try {
+        items = await checkDownloadItems(items);
+        var files = await new Promise(function(resolve) {
+          utils$1.reduceAsync(items, [], downloadNextFile, function(err, files) {
+            if (err) {
+              gui.alert(err);
+              resolve(null);
+            } else {
+              resolve(files);
+            }
+          });
+        });
+        if (!files) return;
+        if (!files.length) {
           gui.clearMode();
         } else {
-          receiveFiles(files);
+          await receiveFiles(files, quick);
         }
+      } finally {
+        pendingDownloads--;
+      }
+    }
+
+    // dataviz.jp preview: URLs in the sample data area are allowed (and normalized);
+    // reading any other URL is "your own data" and requires sign-up.
+    // Without the auth client, or for members, everything is allowed.
+    async function checkDownloadItems(items) {
+      var others = items.filter(function(item) {
+        var url = normalizeSampleUrl(item.url);
+        if (url) item.url = url;
+        return !url;
+      });
+      if (others.length === 0 || await requireAction('import_url')) return items;
+      return items.filter(function(item) {
+        return !others.includes(item);
       });
     }
 
@@ -2420,11 +2768,24 @@
 
   function WriteFilesProxy(gui) {
     // replace CLI version of writeFiles()
+    // All file output (export dialog, console -o, -info save-to, ...) goes through here.
+    // dataviz.jp preview: exporting requires sign-up. When blocked, finish without an error
+    // (the sign-up dialog is already shown).
     internal.replaceWriteFiles(function(files, opts, done) {
-      var filename;
       if (!utils$1.isArray(files) || files.length === 0) {
         done("Nothing to export");
-      } else if (GUI.canSaveToServer() && !opts.save_to_download_folder) {
+        return;
+      }
+      gated(getExportAction(files), function() {
+        writeFiles(files, opts, done);
+      }, function() {
+        done();
+      });
+    });
+
+    function writeFiles(files, opts, done) {
+      var filename;
+      if (GUI.canSaveToServer() && !opts.save_to_download_folder) {
         var paths = internal.getOutputPaths(utils$1.pluck(files, 'filename'), opts);
         var data = utils$1.pluck(files, 'content');
         saveFilesToServer(paths, data, function(err) {
@@ -2448,7 +2809,7 @@
         filename = internal.getCommonFileBase(utils$1.pluck(files, 'filename')) || "output";
         saveZipFile(filename + ".zip", files, done);
       }
-    });
+    }
   }
 
   // Replaces functions for reading from files with functions that try to match
@@ -3696,7 +4057,16 @@
       return internal.groupLayersByDataset(targets);
     }
 
+    // dataviz.jp preview: exporting requires sign-up (SVG: image, other formats: data).
+    // Synchronous when allowed, so showSaveFilePicker() still gets the user gesture.
     function onExportClick() {
+      // (read the format without parsing the options; parse errors are reported later)
+      var match = /(?:^|\s)format=['"]?([a-z0-9]+)/i.exec(getExportOptsAsString());
+      var format = match ? match[1] : getSelectedFormat();
+      gated(getExportActionForFormat(format), exportSelection);
+    }
+
+    function exportSelection() {
       var layers = getSelectedLayers();
       if (layers.length === 0) {
         return gui.alert('No layers were selected');
@@ -4358,6 +4728,11 @@
         }
         commands.push('-target ' + getTargetFromLayer(lyr));
       }
+    };
+
+    // copy of the recorded commands (used to restore a dataviz.jp preview session after sign-up)
+    this.getCommands = function() {
+      return commands.slice();
     };
 
     this.toCommandLineString = function() {
@@ -11480,6 +11855,297 @@
     return gui;
   }
 
+  // dataviz.jp sample data for the mapshaper web UI:
+
+  var PICKER_TAG = 'dataviz-sample-picker';
+  var DEFAULT_APP_URL = 'https://app.dataviz.jp';
+
+  function getAppUrl() {
+    return window.datavizAuthUrl || DEFAULT_APP_URL;
+  }
+
+  function DatavizSampleControl(gui, importControl) {
+    var samples = {}; // {<file name>: {catalogId, url, source, sourceUrl}}
+    var lastCatalogId = null;
+    var picker = null;
+    var buttons = ['dvz-sample-btn', 'add-sample-btn'].map(function(id) {
+      return document.getElementById(id);
+    }).filter(Boolean);
+
+    gui.on('sample_imported', function(e) {
+      var d = e.data || {};
+      if (!d.name || !d.url) return;
+      samples[d.name] = {
+        catalogId: d.catalogId || null,
+        url: d.url,
+        source: d.source || '',
+        sourceUrl: d.sourceUrl || ''
+      };
+      if (d.catalogId) lastCatalogId = d.catalogId;
+      showCredits();
+    });
+
+    configureTrialGate({
+      toolId: PREVIEW_TOOL_ID,
+      serializeState: serializeState,
+      restoreState: restoreState,
+      getSampleId: function() { return lastCatalogId; }
+    });
+    document.addEventListener('dataviz-trial-resume', onTrialResume);
+    initTrialBarSpacing(gui);
+    loadPicker();
+
+    function loadPicker() {
+      if (!buttons.length || !window.customElements) return;
+      if (!window.customElements.get(PICKER_TAG)) {
+        var script = document.createElement('script');
+        script.src = getAppUrl() + '/lib/dataviz-sample-picker.js';
+        script.async = true;
+        script.onerror = function() {
+          console.warn('[mapshaper] Unable to load the sample picker');
+        };
+        document.head.appendChild(script);
+      }
+      window.customElements.whenDefined(PICKER_TAG).then(initPicker);
+    }
+
+    function initPicker() {
+      picker = document.createElement(PICKER_TAG);
+      document.body.appendChild(picker);
+      if (typeof picker.setToolContext == 'function') {
+        picker.setToolContext(PREVIEW_TOOL_ID);
+      }
+      picker.addEventListener('sample-data-selected', onSampleSelected);
+      buttons.forEach(function(btn) {
+        btn.addEventListener('click', function(e) {
+          e.preventDefault();
+          e.stopPropagation();
+          picker.open();
+        });
+        btn.classList.remove('hidden');
+      });
+    }
+
+    function onSampleSelected(e) {
+      var d = e.detail || {};
+      if (typeof d.url != 'string' || !d.url) return;
+      importSample({
+        url: d.url,
+        catalogId: d.catalogId || null,
+        source: d.source || '',
+        sourceUrl: d.sourceUrl || ''
+      });
+    }
+
+    // Resolves to true if the sample was imported
+    function importSample(o) {
+      return importControl.importSampleFromUrl(o.url, {
+        name: getSampleFileName(o.url),
+        quick: true,
+        catalogId: o.catalogId,
+        source: o.source,
+        sourceUrl: o.sourceUrl
+      }).catch(function(err) {
+        console.error(err);
+        return false;
+      });
+    }
+
+    function showCredits() {
+      var container = document.querySelector('#mshp-main-page .map-area');
+      if (!container) return;
+      var seen = {};
+      var credits = Object.keys(samples).map(function(name) {
+        return samples[name];
+      }).filter(function(o) {
+        if (!o.source || seen[o.source]) return false;
+        seen[o.source] = true;
+        return true;
+      });
+      var el = document.getElementById('dvz-sample-credit');
+      if (!el) {
+        el = document.createElement('div');
+        el.id = 'dvz-sample-credit';
+        el.className = 'dvz-sample-credit';
+        container.appendChild(el);
+      }
+      el.textContent = '';
+      el.hidden = credits.length === 0;
+      if (!credits.length) return;
+      el.appendChild(document.createTextNode('出典: '));
+      credits.forEach(function(o, i) {
+        var href = safeHttpsUrl(o.sourceUrl);
+        var item;
+        if (i > 0) el.appendChild(document.createTextNode('、'));
+        if (href) {
+          item = document.createElement('a');
+          item.href = href;
+          item.target = '_blank';
+          item.rel = 'noopener noreferrer';
+        } else {
+          item = document.createElement('span');
+        }
+        item.textContent = o.source;
+        el.appendChild(item);
+      });
+    }
+
+    // ---- Restore after sign-up ----
+
+    function serializeState() {
+      return buildResumeState(samples, gui.session.getCommands());
+    }
+
+    async function restoreState(raw) {
+      var state = parseResumeState(raw, normalizeSampleUrl);
+      if (!state) throw new Error('Invalid mapshaper preview state');
+      var loaded = 0;
+      // Replayed commands print the same messages as before (e.g. "Repaired 4 intersections");
+      // don't show them as popups. Errors stop the replay and are logged to the browser console.
+      internal.setLoggingFunctions(function() {
+        internal.logArgs(arguments);
+      }, quietStop, quietStop);
+      try {
+        loaded = await replay(getRestoreSteps(state), state.samples);
+      } finally {
+        if (!document.body.classList.contains('console-open')) {
+          setLoggingForGUI(gui); // restore the default (popup) messages
+        }
+      }
+      if (loaded === 0) throw new Error('Unable to load the sample data');
+    }
+
+    function getRestoreSteps(state) {
+      var steps = getReplaySteps(state.commands, state.samples);
+      if (!steps.some(function(step) { return step.type == 'sample'; })) {
+        // no import in the history (e.g. dropped because the state was too large)
+        return Object.keys(state.samples).map(function(name) {
+          return {type: 'sample', name: name};
+        });
+      }
+      if (!steps.every(canReplay)) {
+        // commands that can't be parsed: restore the samples only
+        return steps.filter(function(step) { return step.type == 'sample'; });
+      }
+      return steps;
+    }
+
+    async function replay(steps, samples) {
+      var loaded = 0;
+      for (var step of steps) {
+        if (step.type == 'sample') {
+          if (await importSample(samples[step.name])) {
+            loaded++;
+          } else {
+            break; // later commands may depend on this sample
+          }
+        } else if (loaded > 0) {
+          if (!await runCommands(step.str)) {
+            console.warn('[mapshaper] Unable to replay command:', step.str);
+            break;
+          }
+        }
+      }
+      return loaded;
+    }
+
+    function quietStop() {
+      var msg = GUI.formatMessageArgs(arguments);
+      console.warn('[mapshaper] ' + msg);
+      throw new Error(msg);
+    }
+
+    function canReplay(step) {
+      if (step.type != 'commands') return true;
+      try {
+        internal.parseConsoleCommands(step.str);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function runCommands(str) {
+      return new Promise(function(resolve) {
+        try {
+          gui.console.runMapshaperCommands(str, function(err, flags) {
+            if (flags) gui.clearMode();
+            resolve(!err);
+          });
+        } catch (e) {
+          resolve(false);
+        }
+      });
+    }
+
+    // Signed up in another browser (no saved state) or the state could not be restored:
+    // load the sample from the catalog, if nothing has been loaded yet.
+    function onTrialResume(e) {
+      var d = e.detail || {};
+      if (d.restored != 'sample_only' || !d.sampleId) return;
+      if (importControl.hasDataOrPendingImport()) return;
+      loadCatalogSample(d.sampleId);
+    }
+
+    async function loadCatalogSample(catalogId) {
+      var entry;
+      try {
+        var resp = await fetch(getAppUrl() + '/catalog.json');
+        var catalog = resp.ok ? await resp.json() : null;
+        var entries = catalog && Array.isArray(catalog.entries) ? catalog.entries : [];
+        entry = entries.find(function(o) { return o && o.id === catalogId; });
+      } catch (err) {
+        console.warn('[mapshaper] Unable to load the sample catalog', err);
+        return false;
+      }
+      var tools = entry && Array.isArray(entry.compatibleTools) ? entry.compatibleTools : [];
+      var compatible = tools.some(function(token) {
+        return String(token).split('/')[0] == PREVIEW_TOOL_ID;
+      });
+      var url = compatible ? normalizeSampleUrl(entry.fileUrl) : null;
+      if (!url || importControl.hasDataOrPendingImport()) return false;
+      return importSample({
+        url: url,
+        catalogId: catalogId,
+        source: typeof entry.source == 'string' ? entry.source : '',
+        sourceUrl: typeof entry.sourceUrl == 'string' ? entry.sourceUrl : ''
+      });
+    }
+  }
+
+  // The preview trial bar (<dataviz-trial-gate>, shadow DOM) is fixed to the bottom of
+  // the window and would cover the bottom of the map and the console input.
+  // While it is visible, raise the bottom of the main areas by its height.
+  function initTrialBarSpacing(gui) {
+    var current = -1;
+    var timer = null;
+
+    function update() {
+      timer = null;
+      var el = document.querySelector('dataviz-trial-gate');
+      var bar = el && el.barVisible && el.shadowRoot ? el.shadowRoot.querySelector('.dvg-bar') : null;
+      var height = bar ? Math.ceil(bar.getBoundingClientRect().height) : 0;
+      if (height == current) return;
+      var resize = current > 0 || height > 0;
+      current = height;
+      document.body.style.setProperty('--dvz-trial-bar-height', height + 'px');
+      document.body.classList.toggle('dvz-trial-bar', height > 0);
+      if (resize) gui.dispatchEvent('resize');
+    }
+
+    function schedule() {
+      if (timer === null) timer = setTimeout(update, 0);
+    }
+
+    document.addEventListener('dataviz-access-change', schedule);
+    // clicks inside the gate's shadow DOM (e.g. the bar's close button) are retargeted to the host
+    document.addEventListener('click', function(e) {
+      if (e.target && e.target.tagName == 'DATAVIZ-TRIAL-GATE') schedule();
+    }, true);
+    window.addEventListener('resize', schedule);
+    schedule();
+  }
+
   // This is the entry point for bundling mapshaper's web UI
 
   onload(function() {
@@ -11502,8 +12168,16 @@
     } else {
       opts.files = [];
     }
-    if (vars.files) {
+    // dataviz.jp preview: when returning from sign-up (dvz_resume), the session is restored
+    // from the saved state, so don't load the files in the URL
+    var resuming = !!vars.dvz_resume;
+    if (vars.files && !resuming) {
       opts.files = opts.files.concat(vars.files.split(','));
+    }
+    // ?data_url=<url> (dataviz.jp convention): import one file with default options.
+    // Sample URLs are normalized; other URLs are checked by the preview gate before loading.
+    if (typeof vars.data_url == 'string' && vars.data_url && !resuming) {
+      opts.data_url = normalizeSampleUrl(vars.data_url) || vars.data_url;
     }
     if (manifest.catalog) {
       opts.catalog = manifest.catalog;
@@ -11532,17 +12206,20 @@
     new AlertControl(gui);
     new RepairControl(gui);
     new SimplifyControl(gui);
-    new ImportControl(gui, importOpts);
+    var importControl = new ImportControl(gui, importOpts);
     new ExportControl(gui);
     new LayerControl(gui);
     gui.console = new Console(gui);
+    new DatavizSampleControl(gui, importControl);
 
     startEditing = function() {};
 
     window.addEventListener('beforeunload', function(e) {
       // don't prompt if there are no datasets (this means the last layer was deleted,
       // hitting the 'cancel' button would leave the interface in a bad state)
-      if (gui.session.unsavedChanges() && !gui.model.isEmpty()) {
+      // dataviz.jp preview: work can't be exported anyway, and leaving for sign-up
+      // keeps the session (restored after sign-up), so don't prompt
+      if (gui.session.unsavedChanges() && !gui.model.isEmpty() && !isPreview()) {
         e.returnValue = 'There are unsaved changes.';
         e.preventDefault();
       }

@@ -4,6 +4,7 @@ import { sortLayersForMenuDisplay, cleanLayerName, formatLayerNameForDisplay } f
 import { El } from './gui-el';
 import { GUI } from './gui-lib';
 import { ClickText2 } from './gui-elements';
+import { gated, getExportActionForFormat } from './gui-dataviz-preview.mjs';
 
 // Export buttons and their behavior
 export var ExportControl = function(gui) {
@@ -59,7 +60,16 @@ export var ExportControl = function(gui) {
     return internal.groupLayersByDataset(targets);
   }
 
+  // dataviz.jp preview: exporting requires sign-up (SVG: image, other formats: data).
+  // Synchronous when allowed, so showSaveFilePicker() still gets the user gesture.
   function onExportClick() {
+    // (read the format without parsing the options; parse errors are reported later)
+    var match = /(?:^|\s)format=['"]?([a-z0-9]+)/i.exec(getExportOptsAsString());
+    var format = match ? match[1] : getSelectedFormat();
+    gated(getExportActionForFormat(format), exportSelection);
+  }
+
+  function exportSelection() {
     var layers = getSelectedLayers();
     if (layers.length === 0) {
       return gui.alert('No layers were selected');
